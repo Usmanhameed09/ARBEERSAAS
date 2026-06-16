@@ -21,6 +21,7 @@ import {
   LogOut,
   Menu,
   X,
+  DollarSign,
 } from "lucide-react";
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
@@ -44,6 +45,7 @@ const navItems: NavItem[] = [
     subItems: [
       { label: "All Opportunities", icon: List, href: "/opportunities" },
       { label: "Saved", icon: Bookmark, href: "/opportunities/saved" },
+      { label: "Bid Prices", icon: DollarSign, href: "/opportunities/bid-prices" },
       { label: "Pipeline", icon: GitBranch, href: "/opportunities/pipeline" },
     ],
   },
@@ -91,8 +93,10 @@ export default function Sidebar() {
   );
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  // Close mobile menu on route change
+  // Close mobile menu on route change — intentional setState in effect
+  // (syncing UI to navigation); no-ops on desktop where the menu is already closed.
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setMobileOpen(false);
   }, [pathname]);
 
