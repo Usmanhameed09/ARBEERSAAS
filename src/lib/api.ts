@@ -256,6 +256,26 @@ export async function loadOpportunitiesFromDB(
   return resp.json();
 }
 
+export interface BidPriceRow {
+  noticeId: string;
+  title: string;
+  agency: string;
+  postedDate: string;
+  predictedBid: number | null;   // scan-time prediction (incumbent-based)
+  lowBid: number | null;
+  highBid: number | null;
+  draftTotal: number | null;     // AI-generated during draft creation (no incumbent needed)
+  draftId: string | null;
+}
+
+/** Merged bid prices: scan-time predictions + draft-generated CLIN totals. */
+export async function getBidPrices(): Promise<{ rows: BidPriceRow[]; total: number }> {
+  const resp = await fetch(`${API_BASE}/bid-prices`, { headers: getAuthHeaders() });
+  if (!resp.ok) return { rows: [], total: 0 };
+  const data = await resp.json();
+  return { rows: data.rows || [], total: data.total || 0 };
+}
+
 /** Delete a single archived opportunity by noticeId */
 export async function deleteArchivedOpportunity(noticeId: string): Promise<{ success: boolean }> {
   const resp = await fetch(`${API_BASE}/opp-store/delete/${encodeURIComponent(noticeId)}`, {
