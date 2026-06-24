@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import StartOutreachButton from "@/components/StartOutreachButton";
+import PricingComparables from "@/components/PricingComparables";
 import {
   X,
   Calendar,
@@ -375,6 +376,9 @@ export default function OpportunityDetailModal({
                   <p className="text-[10px] sm:text-[11px] text-emerald-700 font-medium leading-snug">{opportunity.pricingPrediction.strategy}</p>
                 </div>
               )}
+
+              {/* Comparable contracts — see & confirm what the estimate is based on */}
+              {opportunity.noticeId && <PricingComparables noticeId={opportunity.noticeId} />}
             </div>
           )}
           {!opportunity.pricingPrediction?.predictedBid && opportunity.marketBenchmark && opportunity.marketBenchmark.sampleSize >= 3 && (

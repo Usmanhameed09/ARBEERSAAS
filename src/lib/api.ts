@@ -256,6 +256,41 @@ export async function loadOpportunitiesFromDB(
   return resp.json();
 }
 
+export interface PricingComparable {
+  name: string;
+  amount: number;
+  years: number;
+  annualRate: number;
+  description: string;
+  score: number;
+}
+
+export interface PricingComparablesResult {
+  success: boolean;
+  comparables: PricingComparable[];
+  term?: number;
+  termBasis?: string;
+  selectedAnnualRate?: number | null;
+  recommended?: number | null;
+  low?: number | null;
+  high?: number | null;
+  note?: string;
+  error?: string;
+}
+
+/** Fetch the comparable contracts behind a solicitation's bid estimate. */
+export async function getPricingComparables(noticeId: string): Promise<PricingComparablesResult> {
+  try {
+    const resp = await fetch(`${API_BASE}/pricing/comparables?noticeId=${encodeURIComponent(noticeId)}`, {
+      headers: getAuthHeaders(),
+    });
+    if (!resp.ok) return { success: false, comparables: [], error: `HTTP ${resp.status}` };
+    return (await resp.json()) as PricingComparablesResult;
+  } catch (e) {
+    return { success: false, comparables: [], error: e instanceof Error ? e.message : "Network error" };
+  }
+}
+
 export interface BidPriceRow {
   noticeId: string;
   title: string;
