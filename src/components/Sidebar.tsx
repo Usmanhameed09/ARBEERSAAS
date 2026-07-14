@@ -16,12 +16,12 @@ import {
   List,
   GitBranch,
   Wrench,
-  PhoneCall,
   Mail,
   LogOut,
   Menu,
   X,
   DollarSign,
+  BookOpen,
 } from "lucide-react";
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
@@ -57,11 +57,11 @@ const navItems: NavItem[] = [
     href: "/outreach",
     subItems: [
       { label: "Overview", icon: Megaphone, href: "/outreach" },
-      { label: "Call Log", icon: PhoneCall, href: "/outreach/calls" },
       { label: "Sent Emails", icon: Mail, href: "/outreach/emails" },
       { label: "Settings", icon: Wrench, href: "/outreach/settings" },
     ],
   },
+  { label: "SOP & Guide", icon: BookOpen, href: "/sop" },
   { label: "Profile", icon: UserRound, href: "/profile" },
   { label: "Logout", icon: LogOut, href: "/logout" },
 ];
