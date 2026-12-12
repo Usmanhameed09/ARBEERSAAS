@@ -12,8 +12,9 @@
  * the RFP-style sections come out quote-appropriate (concise), not RFP-verbose.
  */
 
-import { useState } from "react";
-import { X, Sparkles, CheckCircle2, Info } from "lucide-react";
+import { useEffect, useState } from "react";
+import { X, Sparkles, CheckCircle2, Info, Loader2 } from "lucide-react";
+import { getProposalTemplate } from "@/lib/api";
 
 export interface SectionOption {
   key: string;
@@ -46,6 +47,39 @@ export default function DraftSectionPickerModal({ onConfirm, onClose }: Props) {
   const [selected, setSelected] = useState<Set<string>>(
     new Set(ALL_SECTIONS.filter((s) => s.defaultForRfq).map((s) => s.key)),
   );
+  // When the account's proposal template is active, offer ITS sections instead
+  // of the legacy list. null = still loading, [] = template off → legacy list.
+  const [tplSections, setTplSections] = useState<SectionOption[] | null>(null);
+  const [tplName, setTplName] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const r = await getProposalTemplate();
+      if (cancelled) return;
+      const t = r?.template;
+      if (!t || !t.active) { setTplSections([]); return; }
+      const opts: SectionOption[] = t.sections
+        .filter((s) => s.enabled)
+        .map((s) => ({
+          key: s.key,
+          title: `${s.number ? s.number + ". " : ""}${s.title}`,
+          description: s.subsections.length
+            ? s.subsections.map((x) => `${x.number ? x.number + " " : ""}${x.title}`).join(" · ")
+            : "",
+          defaultForRfq: true,
+          isExtra: false,
+        }));
+      if (t.document.includeComplianceMatrix) {
+        opts.push({ key: "complianceMatrix", title: "Compliance Matrix (internal)", description: "Requirements mapped to your sections — for your review, not in the PDF.", defaultForRfq: true, isExtra: false });
+      }
+      opts.push({ key: "clinData", title: "Price / CLIN Pricing", description: "Line-item pricing and the total used in the Price paragraph.", defaultForRfq: true, isExtra: false });
+      setTplName(t.name);
+      setTplSections(opts);
+      setSelected(new Set(opts.map((o) => o.key)));
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   const toggle = (key: string) => {
     setSelected((prev) => {
@@ -56,8 +90,10 @@ export default function DraftSectionPickerModal({ onConfirm, onClose }: Props) {
     });
   };
 
-  const extras = ALL_SECTIONS.filter((s) => s.isExtra);
-  const defaults = ALL_SECTIONS.filter((s) => !s.isExtra);
+  const usingTemplate = Boolean(tplSections && tplSections.length > 0);
+  const source = usingTemplate ? (tplSections as SectionOption[]) : ALL_SECTIONS;
+  const extras = source.filter((s) => s.isExtra);
+  const defaults = source.filter((s) => !s.isExtra);
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-start justify-center overflow-y-auto p-4 sm:p-8">
@@ -70,7 +106,9 @@ export default function DraftSectionPickerModal({ onConfirm, onClose }: Props) {
               <h2 className="text-base font-bold text-slate-800">Customize RFQ Draft Sections</h2>
             </div>
             <p className="text-[11px] text-slate-500 mt-1">
-              Pick which sections to include. RFQ defaults are pre-checked — add extras if the RFQ asks for them.
+              {usingTemplate
+                ? `Sections from your proposal template "${tplName}". Untick any the RFQ does not need.`
+                : "Pick which sections to include. RFQ defaults are pre-checked — add extras if the RFQ asks for them."}
             </p>
           </div>
           <button onClick={onClose} className="text-slate-400 hover:text-slate-600 shrink-0">
@@ -81,8 +119,13 @@ export default function DraftSectionPickerModal({ onConfirm, onClose }: Props) {
         {/* Standard RFQ sections */}
         <div className="px-5 sm:px-7 py-4 border-b border-slate-100">
           <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500 mb-2">
-            Standard RFQ Sections
+            {usingTemplate ? "Proposal Template Sections" : "Standard RFQ Sections"}
           </div>
+          {tplSections === null && (
+            <div className="flex items-center gap-2 text-[11px] text-slate-500 py-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading your proposal template…
+            </div>
+          )}
           <div className="space-y-1.5">
             {defaults.map((s) => (
               <label
@@ -105,6 +148,7 @@ export default function DraftSectionPickerModal({ onConfirm, onClose }: Props) {
         </div>
 
         {/* Extra (normally-RFP) sections */}
+        {extras.length > 0 && (
         <div className="px-5 sm:px-7 py-4">
           <div className="flex items-center gap-1.5 mb-2">
             <div className="text-[10px] font-bold uppercase tracking-wide text-indigo-600">
@@ -136,6 +180,7 @@ export default function DraftSectionPickerModal({ onConfirm, onClose }: Props) {
             ))}
           </div>
         </div>
+        )}
 
         {/* Footer */}
         <div className="px-5 sm:px-7 py-4 border-t border-slate-200 bg-slate-50 rounded-b-2xl flex items-center justify-between gap-3">
@@ -151,7 +196,7 @@ export default function DraftSectionPickerModal({ onConfirm, onClose }: Props) {
             </button>
             <button
               onClick={() => onConfirm(Array.from(selected))}
-              disabled={selected.size === 0}
+              disabled={selected.size === 0 || tplSections === null}
               className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-amber-600 text-white hover:bg-amber-700 disabled:bg-amber-300 transition-colors"
             >
               <CheckCircle2 className="w-3.5 h-3.5" />

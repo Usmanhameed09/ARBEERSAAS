@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState, useCallback, useRef, useMemo } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   FileText,
@@ -39,9 +39,10 @@ import type { DraftResult, SectionProvenance, ProvenanceSource, ComplianceVerifi
 import { API_BASE, saveDraft, loadDraft, rewriteSection, formatReviewSection, extractPageLimits, updateDraftStatus,
          fetchAmendmentTemplate, fillSF18 } from "@/lib/api";
 import { DIRECT_BACKEND_API_BASE } from "@/lib/apiBase";
-import type { PageLimit, FormattingReq } from "@/lib/api";
+import type { PageLimit, FormattingReq, ProposalTemplate } from "@/lib/api";
 import SectionContent, { splitContent, loadMermaid } from "@/components/SectionContent";
 import DraftChatPanel from "@/components/DraftChatPanel";
+import PricingAssumptionsPanel from "@/components/PricingAssumptionsPanel";
 
 interface DraftSection {
   key: string;
@@ -66,6 +67,40 @@ const SECTION_DEFS: DraftSection[] = [
   { key: "repsAndCerts", title: "Reps & Certifications", icon: <Shield className="w-3.5 h-3.5" />, volume: "Vol IV" },
 ];
 
+// Sidebar/PDF section list for drafts generated from the account's proposal
+// template (snapshot stored in opportunity.proposalTemplate).
+function templateSectionDefs(tpl: ProposalTemplate): DraftSection[] {
+  const defs: DraftSection[] = (tpl.sections || [])
+    .filter((s) => s.enabled)
+    .map((s) => ({
+      key: s.key,
+      title: `${s.number ? s.number + ". " : ""}${s.title}`,
+      icon: <FileText className="w-3.5 h-3.5" />,
+    }));
+  defs.push({ key: "complianceMatrix", title: "Compliance Matrix (Internal)", icon: <CheckCircle2 className="w-3.5 h-3.5" />, volume: "Internal", internalOnly: true });
+  defs.push({ key: "clinData", title: "Price Schedule (CLIN)", icon: <DollarSign className="w-3.5 h-3.5" /> });
+  return defs;
+}
+
+function getDraftTemplate(d: unknown): ProposalTemplate | null {
+  const t = (d as { opportunity?: { proposalTemplate?: ProposalTemplate } } | null)?.opportunity?.proposalTemplate;
+  return t && Array.isArray(t.sections) && t.sections.length > 0 ? t : null;
+}
+
+// 90 → "ninety (90)" for the validity statement.
+function daysInWords(n: number): string {
+  const ones = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
+  const tens = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
+  const words = (x: number): string => {
+    if (x < 20) return ones[x];
+    if (x < 100) return tens[Math.floor(x / 10)] + (x % 10 ? "-" + ones[x % 10] : "");
+    if (x < 1000) return ones[Math.floor(x / 100)] + " hundred" + (x % 100 ? " " + words(x % 100) : "");
+    return String(x);
+  };
+  return n > 0 && n < 1000 ? `${words(n)} (${n})` : String(n);
+}
+
 // Normalize SAM.gov-style ALL CAPS "X, DEPARTMENT OF" → "Department of X"
 // (also handles OFFICE OF, AGENCY OF, BUREAU OF, COMMISSION OF). Title-cases
 // the result. If the input is already a proper full name, returns it unchanged.
@@ -76,10 +111,10 @@ function normalizeAgencyName(raw: string | undefined | null): string {
     str.toLowerCase().replace(/\b([a-z])([a-z']*)/g, (_m, a, b) => a.toUpperCase() + b);
   // Match "<NAME>, DEPARTMENT OF" / "<NAME> DEPT OF" / "<NAME>, OFFICE OF" / etc.
   // Comma is optional — SAM and LLM both produce variants.
-  const m = s.match(/^(.+?)[,\s]+(DEPARTMENT|DEPT\.?|OFFICE|AGENCY|BUREAU|COMMISSION)\s+OF\.?\s*$/i);
+  const m = s.match(/^(.+?)[,\s]+(DEPARTMENT|DEPT\.?|OFFICE|AGENCY|BUREAU|COMMISSION)\s+OF\.?(\s+THE)?\s*$/i);
   if (m) {
     const kindNorm = m[2].toUpperCase().replace(/\./g, "").startsWith("DEPT") ? "Department" : titleCase(m[2].replace(/\./g, ""));
-    return `${kindNorm} of ${titleCase(m[1].trim().replace(/,$/, ""))}`;
+    return `${kindNorm} of ${m[3] ? "the " : ""}${titleCase(m[1].trim().replace(/,$/, ""))}`;
   }
   // Fully UPPERCASE → title-case it
   if (s === s.toUpperCase() && /[A-Z]/.test(s)) return titleCase(s);
@@ -321,6 +356,12 @@ function formatClinForDisplay(groups: ClinGroup[]): string {
 export default function DraftViewerPage() {
   const searchParams = useSearchParams();
   const [data, setData] = useState<DraftResult | null>(null);
+  // Proposal template snapshot this draft was generated with (null = legacy layout).
+  const proposalTemplate = useMemo(() => getDraftTemplate(data), [data]);
+  const sectionDefs = useMemo(
+    () => (proposalTemplate ? templateSectionDefs(proposalTemplate) : SECTION_DEFS),
+    [proposalTemplate],
+  );
   const [activeSection, setActiveSection] = useState(0);
   const [editMode, setEditMode] = useState(false);
   const [editedContent, setEditedContent] = useState<Record<string, string>>({});
@@ -385,7 +426,8 @@ export default function DraftViewerPage() {
     (data as unknown as { compliance?: ComplianceVerification | null })?.compliance || null;
 
   // Helper to initialize editedContent from draft data
-  const initializeContent = useCallback((draft: Record<string, string>) => {
+  const initializeContent = useCallback((draft: Record<string, string>, tpl?: ProposalTemplate | null) => {
+    const defs = tpl ? templateSectionDefs(tpl) : SECTION_DEFS;
     console.log("[initializeContent] called with draft type:", typeof draft, "keys:", draft ? Object.keys(draft) : "null");
     if (!draft || typeof draft !== "object") {
       console.error("[initializeContent] draft is not an object!", draft);
@@ -402,7 +444,7 @@ export default function DraftViewerPage() {
     };
 
     const initial: Record<string, string> = {};
-    SECTION_DEFS.forEach((s) => {
+    defs.forEach((s) => {
       let content = fallbacks[s.key] !== undefined ? fallbacks[s.key] : (d[s.key] || "");
       if (s.key === "clinData" && content) {
         try {
@@ -427,7 +469,7 @@ export default function DraftViewerPage() {
     // in extraSections so the sidebar + PDF render them.
     // BUT: skip metadata-only fields like `draftTitle` (set by the backend's
     // response_mapper as the proposal title, not as a real proposal section).
-    const knownKeys = new Set(SECTION_DEFS.map((s) => s.key));
+    const knownKeys = new Set(defs.map((s) => s.key));
     const METADATA_KEYS = new Set([
       "draftTitle", "draftId", "_draftId", "version", "status",
       "createdAt", "updatedAt", "lastSavedAt",
@@ -480,7 +522,7 @@ export default function DraftViewerPage() {
             setData(result);
             setDraftId(urlDraftId);
             if (result.status) setDraftStatus(result.status);
-            initializeContent(result.draft as unknown as Record<string, string>);
+            initializeContent(result.draft as unknown as Record<string, string>, getDraftTemplate(result));
             if (result.pageLimits) setPageLimits(result.pageLimits);
             if (result.formattingRequirements) setFormattingReqs(result.formattingRequirements);
           } else {
@@ -510,7 +552,7 @@ export default function DraftViewerPage() {
           }
           setData(parsed);
           if (parsed.draft) {
-            initializeContent(parsed.draft);
+            initializeContent(parsed.draft, getDraftTemplate(parsed));
           }
           // Auto-save new drafts to backend
           if (!parsed._draftId) {
@@ -533,6 +575,9 @@ export default function DraftViewerPage() {
         // so the PDF generator knows on reload whether to skip the inline CLIN
         // table. Strip the heavy `base64` to keep the row small; the
         // "Download Filled Excel" button re-fetches it on demand.
+        if (parsed.pricingModel) {
+          oppJson.pricingModel = parsed.pricingModel;
+        }
         const pe = parsed.pricingExcel;
         if (pe && (pe.filename || pe.source)) {
           oppJson.pricingExcel = {
@@ -617,6 +662,9 @@ export default function DraftViewerPage() {
       if (curData.attachmentAnalysis) {
         oppJson.attachmentAnalysis = curData.attachmentAnalysis;
       }
+      if (curData.pricingModel) {
+        oppJson.pricingModel = curData.pricingModel;
+      }
       const pe = curData.pricingExcel;
       if (pe && (pe.filename || pe.source)) {
         oppJson.pricingExcel = { filename: pe.filename, source: pe.source, generated: pe.generated };
@@ -660,6 +708,9 @@ export default function DraftViewerPage() {
       const oppJson2 = { ...(curData.opportunity || {}) } as Record<string, unknown>;
       if (curData.attachmentAnalysis) {
         oppJson2.attachmentAnalysis = curData.attachmentAnalysis;
+      }
+      if (curData.pricingModel) {
+        oppJson2.pricingModel = curData.pricingModel;
       }
       const pe2 = curData.pricingExcel;
       if (pe2 && (pe2.filename || pe2.source)) {
@@ -821,7 +872,7 @@ export default function DraftViewerPage() {
           // Register the new section in the sidebar if it doesn't already exist
           // in SECTION_DEFS or extraSections, so it shows up in the UI and PDF.
           setExtraSections((prev) => {
-            const known = new Set([...SECTION_DEFS.map((s) => s.key), ...prev.map((s) => s.key)]);
+            const known = new Set([...sectionDefs.map((s) => s.key), ...prev.map((s) => s.key)]);
             if (known.has(key)) return prev;
             const newDef: DraftSection = {
               key,
@@ -881,7 +932,7 @@ export default function DraftViewerPage() {
           break;
       }
     },
-    [triggerSave],
+    [triggerSave, sectionDefs],
   );
 
   // AI Rewrite handler
@@ -1022,7 +1073,7 @@ export default function DraftViewerPage() {
   //      draft_chat_uploads, etc.). We always send draftId; never bail just because
   //      the local data doesn't show a URL.
   //   3. Backend returns either {excelBase64} (cache hit) OR {status: "processing", jobId}.
-  //   4. If a jobId, poll /api/draft/pricing-fill-status every 3s for up to 15 min.
+  //   4. If a jobId, poll /api/draft/pricing-fill-status every 3s for up to 40 min.
   //      Show "Filling, please wait — Ns" while polling. No browser timeout possible
   //      because each fetch is short (status query, not the heavy fill itself).
   const handleDownloadPricingExcel = useCallback(async () => {
@@ -1060,19 +1111,25 @@ export default function DraftViewerPage() {
       let clinParsed: unknown = clinContent;
       try { clinParsed = JSON.parse(clinContent); } catch { /* send as text */ }
 
-      // Path 2 — kick off the fill (or get cache hit)
-      const resp = await fetch(`${DIRECT_BACKEND_API_BASE}/draft/fill-pricing-excel`, {
-        method: "POST",
-        headers: authHeader,
-        body: JSON.stringify({
-          sourceUrl: sourceUrlHint || "",
-          clinData: clinParsed,
-          clinText: clinContent,
-          filename: sourceNameHint || "Pricing_Schedule.xlsx",
-          draftId: draftId || undefined,
-          recommendedBid: 0,
-        }),
+      // Path 2 — kick off the fill (or get cache hit / attach to the pre-fill
+      // job the backend started when the draft was generated)
+      const noticeIdHint = (data?.opportunity as { noticeId?: string } | undefined)?.noticeId || "";
+      const kickoffBody = JSON.stringify({
+        sourceUrl: sourceUrlHint || "",
+        clinData: clinParsed,
+        clinText: clinContent,
+        filename: sourceNameHint || "Pricing_Schedule.xlsx",
+        draftId: draftId || undefined,
+        noticeId: noticeIdHint || undefined,
+        recommendedBid: 0,
       });
+      const kickoff = () =>
+        fetch(`${DIRECT_BACKEND_API_BASE}/draft/fill-pricing-excel`, {
+          method: "POST",
+          headers: authHeader,
+          body: kickoffBody,
+        });
+      const resp = await kickoff();
 
       if (!resp.ok) {
         alert(`Fill failed: server returned ${resp.status}.`);
@@ -1095,13 +1152,14 @@ export default function DraftViewerPage() {
       }
 
       // Path 3 — polling loop
-      const jobId = initial.jobId as string | undefined;
+      let jobId = initial.jobId as string | undefined;
       if (!jobId) {
         alert("Backend returned no jobId. Please try again.");
         return;
       }
+      let restarted = false; // one automatic restart if the backend lost the job (restart)
 
-      const MAX_POLL_MS = 15 * 60 * 1000; // 15 min ceiling
+      const MAX_POLL_MS = 40 * 60 * 1000; // 40 min ceiling — dense templates can take ~30 min; the backend job keeps running and caches the result
       const POLL_INTERVAL_MS = 3000;
       const startedAt = Date.now();
 
@@ -1124,13 +1182,28 @@ export default function DraftViewerPage() {
           return;
         }
         if (status.status === "failed") {
+          if (status.retryable && !restarted) {
+            // The backend restarted and forgot the job — start it again once.
+            restarted = true;
+            console.warn("Fill job lost on backend, restarting:", status);
+            const again = await kickoff();
+            const againJson = again.ok ? await again.json() : null;
+            if (againJson?.success && againJson.excelBase64) {
+              downloadBytes(againJson.excelBase64, againJson.filename || "Pricing_Schedule_Filled.xlsx");
+              return;
+            }
+            if (againJson?.success && againJson.jobId) {
+              jobId = againJson.jobId as string;
+              continue;
+            }
+          }
           alert(`Fill failed: ${status.error || "unknown"}`);
           console.error("Fill job failed:", status);
           return;
         }
         // status is "queued" / "running" / "processing" — keep polling
       }
-      alert("Fill is taking longer than expected (>15 min). Check server logs.");
+      alert("Fill is taking longer than expected (>40 min). The backend is still working — click Download again in a few minutes to pick up the finished file.");
     } catch (err) {
       console.error("Excel download error:", err);
       alert(`Download failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -1141,7 +1214,7 @@ export default function DraftViewerPage() {
   }, [data, getContent, draftId]);
 
   const handleCopyAll = useCallback(() => {
-    const sections = SECTION_DEFS.filter((s) => getContent(s.key));
+    const sections = sectionDefs.filter((s) => getContent(s.key));
     const fullText = sections
       .map((s) => `=== ${s.title.toUpperCase()} ===\n\n${getContent(s.key)}`)
       .join("\n\n\n");
@@ -1149,7 +1222,7 @@ export default function DraftViewerPage() {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     });
-  }, [getContent]);
+  }, [getContent, sectionDefs]);
 
   const handleDownloadPdf = useCallback(async (
     mode: "download" | "preview" | "blob" = "download",
@@ -1172,7 +1245,9 @@ export default function DraftViewerPage() {
       const solNum = opp.noticeId || "";
 
       // Helper: add header to each page
+      const tplCfg = proposalTemplate;
       const addPageHeader = (solNumber: string, companyName: string) => {
+        if (tplCfg) return; // template mode: header + "pg. N" stamped on every page at the end
         doc.setFontSize(8);
         doc.setFont("helvetica", "bold");
         doc.setTextColor(100, 100, 100);
@@ -1376,6 +1451,10 @@ export default function DraftViewerPage() {
         }).join("\n");
       };
 
+      // Template mode registers this to collect numbered subsection headings
+      // ("2.1 HOW WORK WILL BE PERFORMED") for the table of contents.
+      let headingHook: ((text: string) => void) | null = null;
+
       // Helper: write markdown-aware multi-line text.
       // Handles: # headings, **bold**, - bullets, 1. numbered, | tables, blockquotes, ```mermaid diagrams.
       const writeMultiLine = (text: string, startY: number, fontSize: number = 10): number => {
@@ -1489,6 +1568,7 @@ export default function DraftViewerPage() {
               [40, 40, 40];
             y += level <= 2 ? 3 : 2;
             y = writeText(headingText, y, fontSize + bump, "bold", shade);
+            if (headingHook) headingHook(headingText);
             y += level <= 2 ? 2 : 1;
             continue;
           }
@@ -1588,9 +1668,409 @@ export default function DraftViewerPage() {
         return y;
       };
 
+      // Price schedule renderer (shared by the legacy and template layouts).
+      // Draws on the current page starting at startY; returns the new y.
+      const renderPricingBlock = (startY: number): number => {
+        let y = startY;
+      const pdfOppWide = data.opportunity as unknown as { attachments?: Array<{ name?: string; type?: string }> } | undefined;
+      const pdfAttachments = pdfOppWide?.attachments || [];
+      const pdfOppHasXlsx = pdfAttachments.some((a) => {
+        const ext = (a?.name || "").toLowerCase().split(".").pop() || "";
+        const tp = (a?.type || "").toUpperCase();
+        return ext === "xlsx" || ext === "xls" || tp === "XLSX" || tp === "XLS" || tp === "EXCEL";
+      });
+      const hasExcelPricing =
+        data.pricingExcel?.source === "template_filled" ||
+        (data.attachmentAnalysis?.pricingFormatType === "spreadsheet" && data.attachmentAnalysis?.pricingFormatUrl) ||
+        pdfOppHasXlsx;
+
+      if (hasExcelPricing) {
+        // RFP with Excel pricing — just add a reference note, no detailed table
+        doc.setFontSize(10);
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(60, 60, 60);
+        doc.text("Pricing is provided in the attached Excel pricing schedule as required by the solicitation.", margin, y);
+        y += 6;
+        const sourceName = data.pricingExcel?.filename
+          || data.attachmentAnalysis?.pricingFormatSource
+          || "Solicitation pricing spreadsheet";
+        doc.text(`Source: ${sourceName}`, margin, y);
+      } else {
+
+      // Try to parse structured CLIN data for table rendering
+      // Use edited content first (user may have edited pricing), fallback to original draft data
+      const rawClinData = getContent("clinData") || data?.draft?.clinData || data?.draft?.clinPricing || "";
+      const clinGroups = parseClinData(rawClinData);
+
+      if (clinGroups && clinGroups.length > 0) {
+        // ── Render proper CLIN table with borders ──
+        const colWidths = [14, 52, 18, 16, 26, 28]; // mm
+        const tableWidth = colWidths.reduce((a, b) => a + b, 0);
+        const tableX = margin;
+        const rowHeight = 5;
+        const subRowHeight = 3.5;
+
+        const drawTableHeader = () => {
+          doc.setFillColor(30, 41, 59); // slate-800
+          doc.rect(tableX, y - 3.5, tableWidth, rowHeight + 1, "F");
+          doc.setFontSize(7);
+          doc.setFont("helvetica", "bold");
+          doc.setTextColor(255, 255, 255);
+          let cx = tableX + 1;
+          const headers = ["ITEM", "SUPPLIES/SERVICE", "QTY", "UNIT", "UNIT PRICE", "AMOUNT"];
+          for (let i = 0; i < headers.length; i++) {
+            doc.text(headers[i], cx, y);
+            cx += colWidths[i];
+          }
+          y += rowHeight + 1;
+        };
+
+        for (const group of clinGroups) {
+          // Period header (Base Year, Option Year 1, etc.)
+          if (y + 20 > pageHeight - 20) {
+            doc.addPage();
+            addPageHeader(solNum, comp.name);
+            y = 22;
+          }
+
+          doc.setFillColor(241, 245, 249); // slate-100
+          doc.rect(tableX, y - 3.5, tableWidth, rowHeight + 1, "F");
+          doc.setDrawColor(200, 200, 200);
+          doc.rect(tableX, y - 3.5, tableWidth, rowHeight + 1, "S");
+          doc.setFontSize(8);
+          doc.setFont("helvetica", "bold");
+          doc.setTextColor(30, 30, 30);
+          doc.text(group.period.toUpperCase(), tableX + 2, y);
+          y += rowHeight + 2;
+
+          // Table header row
+          drawTableHeader();
+
+          for (const item of group.items) {
+            // Check if we need a new page
+            if (y + 18 > pageHeight - 20) {
+              doc.addPage();
+              addPageHeader(solNum, comp.name);
+              y = 22;
+              drawTableHeader();
+            }
+
+            // Main row with item data
+            doc.setFontSize(7);
+            doc.setFont("helvetica", "bold");
+            doc.setTextColor(40, 40, 40);
+            let cx = tableX + 1;
+            doc.text(item.item, cx, y);
+            cx += colWidths[0];
+
+            doc.setFont("helvetica", "normal");
+            // Truncate description to fit
+            const descLines = doc.splitTextToSize(item.description, colWidths[1] - 2);
+            doc.text(descLines[0], cx, y);
+            cx += colWidths[1];
+
+            doc.text(String(item.qty), cx, y);
+            cx += colWidths[2];
+            doc.text(item.unit, cx, y);
+            cx += colWidths[3];
+            doc.text(`$${item.unitPrice.toLocaleString("en-US", { minimumFractionDigits: 2 })}`, cx, y);
+            cx += colWidths[4];
+            doc.setFont("helvetica", "bold");
+            doc.text(`$${item.amount.toLocaleString("en-US", { minimumFractionDigits: 2 })}`, cx, y);
+            y += rowHeight;
+
+            // Sub-row: description continuation + PSC + pricing arrangement
+            doc.setFontSize(6);
+            doc.setFont("helvetica", "italic");
+            doc.setTextColor(100, 100, 100);
+            const descMaxWidth = tableWidth - colWidths[0] - 2;
+            if (descLines.length > 1) {
+              const remainingDesc = descLines.slice(1).join(" ");
+              const wrappedRemaining = doc.splitTextToSize(remainingDesc, descMaxWidth);
+              for (const wLine of wrappedRemaining) {
+                if (y + subRowHeight > pageHeight - 20) {
+                  doc.addPage();
+                  addPageHeader(solNum, comp.name);
+                  y = 22;
+                  drawTableHeader();
+                }
+                doc.text(wLine, tableX + colWidths[0] + 1, y);
+                y += subRowHeight;
+              }
+            }
+            doc.text(`PSC: ${item.psc} | ${item.pricingArrangement}`, tableX + colWidths[0] + 1, y);
+            y += subRowHeight;
+
+            // Light separator between items (no heavy border)
+            y += 1;
+          }
+
+          // Subtotal row
+          const subtotal = group.items.reduce((sum, i) => sum + i.amount, 0);
+          doc.setFillColor(248, 250, 252);
+          doc.rect(tableX, y - 1, tableWidth, rowHeight + 1, "F");
+          doc.setDrawColor(200, 200, 200);
+          doc.rect(tableX, y - 1, tableWidth, rowHeight + 1, "S");
+          doc.setFontSize(7);
+          doc.setFont("helvetica", "bold");
+          doc.setTextColor(30, 30, 30);
+          const subtotalX = tableX + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3];
+          doc.text("SUBTOTAL:", subtotalX, y + 2);
+          doc.text(`$${subtotal.toLocaleString("en-US", { minimumFractionDigits: 2 })}`, subtotalX + colWidths[4], y + 2);
+          y += rowHeight + 4;
+        }
+
+        // Grand total
+        const grandTotal = clinGroups.reduce((sum, g) => sum + g.items.reduce((s, i) => s + i.amount, 0), 0);
+        doc.setFillColor(30, 41, 59);
+        doc.rect(tableX, y - 1, tableWidth, rowHeight + 2, "F");
+        doc.setFontSize(8);
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(255, 255, 255);
+        const grandX = tableX + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3];
+        doc.text("GRAND TOTAL:", grandX, y + 2);
+        doc.text(`$${grandTotal.toLocaleString("en-US", { minimumFractionDigits: 2 })}`, grandX + colWidths[4], y + 2);
+      } else {
+        // Fallback: render pricing as plain text if structured parsing failed
+        const clinText = getContent("clinData") || rawClinData;
+        if (clinText) {
+          doc.setFontSize(9);
+          doc.setFont("helvetica", "normal");
+          doc.setTextColor(40, 40, 40);
+          y = writeMultiLine(clinText, y, 9);
+        }
+      }
+      } // end else (no Excel pricing)
+        return y;
+      };
+
       const bidType = (opp.bidType || "RFQ").toUpperCase();
       const isRFQ = bidType === "RFQ";
 
+      if (tplCfg) {
+        // ═══ PROPOSAL TEMPLATE LAYOUT (user-editable; default = Bidvantage) ═══
+        const tdoc = tplCfg.document;
+        const bidLabel = bidType === "RFQ" || bidType === "RFP" ? bidType : "SOLICITATION";
+        const headerLine = (tdoc.headerText || "")
+          .replace(/\{bidType\}/g, bidLabel)
+          .replace(/\{solicitationNumber\}/g, solNum)
+          .replace(/\s+/g, " ")
+          .trim();
+        const todayStr = new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
+        const agencyName = normalizeAgencyName(opp.agency) || opp.agency || "";
+        const centered = (text: string, yy: number, size: number, style: string, color: [number, number, number] = [30, 30, 30]) => {
+          doc.setFontSize(size);
+          doc.setFont("helvetica", style);
+          doc.setTextColor(...color);
+          const lines = doc.splitTextToSize(text, maxWidth - 10) as string[];
+          for (const l of lines) { doc.text(l, pageWidth / 2, yy, { align: "center" }); yy += size * 0.48; }
+          return yy;
+        };
+
+        // ── Page 1: cover ──
+        let cy = 70;
+        cy = centered((comp.name || "Company Name").toUpperCase(), cy, 22, "bold");
+        const ids = [comp.uei ? `UEI: ${comp.uei}` : "", comp.cageCode ? `CAGE: ${comp.cageCode}` : ""].filter(Boolean).join("   |   ");
+        if (ids) cy = centered(ids, cy + 4, 11, "normal", [70, 70, 70]);
+        if (tdoc.businessDesignation) cy = centered(tdoc.businessDesignation.toUpperCase(), cy + 14, 13, "bold", [50, 50, 50]);
+        if (tdoc.coverTitle) cy = centered(tdoc.coverTitle.toUpperCase(), cy + 14, 20, "bold");
+        if (opp.title) cy = centered(opp.title, cy + 8, 12, "normal", [60, 60, 60]);
+        cy = centered(todayStr, cy + 14, 11, "normal", [70, 70, 70]);
+        centered(`${bidLabel === "SOLICITATION" ? "Solicitation" : bidLabel + "/Solicitation"} Number: ${solNum}`, cy + 6, 11, "bold", [40, 40, 40]);
+
+        // ── Page 2: "Proposal in Response to" ──
+        if (tdoc.includeResponsePage) {
+          doc.addPage();
+          let ry = 34;
+          const label = (t: string) => { doc.setFontSize(11); doc.setFont("helvetica", "bold"); doc.setTextColor(30, 30, 30); doc.text(t, margin, ry); ry += 6; };
+          const val = (t: string) => {
+            if (!t) return;
+            doc.setFontSize(11); doc.setFont("helvetica", "normal"); doc.setTextColor(50, 50, 50);
+            for (const l of doc.splitTextToSize(t, maxWidth) as string[]) { doc.text(l, margin, ry); ry += 5.5; }
+          };
+          const solicitationKind = bidType === "RFQ" ? "Request for Quotation (RFQ) No." : bidType === "RFP" ? "Request for Proposal (RFP) No." : "Solicitation No.";
+          label("Proposal in Response to:");
+          val(solicitationKind);
+          val(solNum);
+          ry += 6;
+          label("Project Title:");
+          val(opp.title || "");
+          ry += 6;
+          label("Solicited by:");
+          val(agencyName);
+          doc.setDrawColor(150, 150, 150);
+          doc.line(margin, ry, margin + 110, ry);
+          ry += 10;
+          label("Submitted by:");
+          val(comp.name || "");
+          val(comp.address || "");
+          if (comp.phone) val(`Phone: ${comp.phone}`);
+          if (comp.email) val(`Email: ${comp.email}`);
+          ry += 4;
+          val(todayStr);
+          ry += 16;
+          label(tdoc.signatureAuthorityLabel || "Signature Authority");
+          val(comp.managerName || "");
+          val(comp.jobTitle || "");
+          val(comp.phone || "");
+          val(comp.email || "");
+          ry += 14;
+          // Signature image from the company profile, if one was uploaded.
+          try {
+            const sigToken = localStorage.getItem("arber_token");
+            const sr = await fetch(`${API_BASE}/profile/signature`, { headers: sigToken ? { Authorization: `Bearer ${sigToken}` } : {} });
+            const sj = sr.ok ? await sr.json() : null;
+            if (sj?.hasSignature && typeof sj.dataUrl === "string") {
+              const fmt = sj.dataUrl.includes("image/png") ? "PNG" : "JPEG";
+              doc.addImage(sj.dataUrl, fmt, margin + 22, ry - 15, 50, 14);
+            }
+          } catch { /* signature optional */ }
+          doc.setFontSize(11); doc.setFont("helvetica", "normal"); doc.setTextColor(30, 30, 30);
+          doc.text("Signature", margin, ry);
+          doc.line(margin + 20, ry, margin + 110, ry);
+        }
+
+        // ── Page 3: table of contents (filled after the body is laid out) ──
+        let tplTocPage = 0;
+        if (tdoc.includeTableOfContents) {
+          doc.addPage();
+          tplTocPage = doc.getNumberOfPages();
+        }
+
+        // ── Body sections ──
+        const tplToc: { title: string; page: number; indent?: boolean }[] = [];
+        const bodyKeysDefault = [
+          ...tplCfg.sections.filter((s) => s.enabled).map((s) => s.key),
+          ...extraSections.map((s) => s.key),
+        ];
+        const bodyKeySet = new Set(bodyKeysDefault);
+        const bodyKeys = sectionOrder
+          ? [...sectionOrder.filter((k) => bodyKeySet.has(k)), ...bodyKeysDefault.filter((k) => !sectionOrder.includes(k))]
+          : bodyKeysDefault;
+        const headingFor = (key: string): string => {
+          const s = tplCfg.sections.find((x) => x.key === key);
+          if (s) return `${s.number ? s.number + ". " : ""}${s.title}`;
+          return extraSections.find((x) => x.key === key)?.title || key;
+        };
+
+        // Current total for the Price paragraph — reflects any re-pricing done in the workspace.
+        const tplClinGroups = parseClinData(getContent("clinData") || data.draft.clinData || data.draft.clinPricing || "");
+        const tplGrandTotal = tplClinGroups
+          ? tplClinGroups.reduce((sum, g) => sum + g.items.reduce((s2, it) => s2 + (Number(it.amount) || 0), 0), 0)
+          : 0;
+        const fmtMoney = (n: number) => `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+        let ty = 0;
+        let firstBody = true;
+        for (const key of bodyKeys) {
+          let content = cleanContentForPdf(getContent(key) || "");
+          if (!content) continue;
+          const heading = headingFor(key);
+          // Drop a leading heading that just repeats the section title.
+          const norm = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+          const firstLine = content.split("\n")[0].trim();
+          const fl = norm(stripInlineMd(firstLine.replace(/^#+\s*/, "")));
+          const titleOnly = norm(heading.replace(/^[\d.]+\s*/, ""));
+          if (fl && titleOnly && (fl === norm(heading) || fl === titleOnly || fl.endsWith(" " + titleOnly))) {
+            content = content.split("\n").slice(1).join("\n").replace(/^\n+/, "");
+          }
+          if (tplGrandTotal > 0) {
+            content = content
+              .replace(/\{\{TOTAL_PRICE\}\}/g, fmtMoney(tplGrandTotal))
+              .replace(/(total (?:firm[- ]fixed[- ])?price of )\$[\d,]+(?:\.\d{1,2})?/gi, `$1${fmtMoney(tplGrandTotal)}`);
+          }
+          if (firstBody || ty + 40 > pageHeight - 20) {
+            doc.addPage();
+            ty = 24;
+          } else {
+            ty += 8;
+          }
+          firstBody = false;
+          tplToc.push({ title: heading, page: doc.getNumberOfPages() });
+          ty = writeText(heading, ty, 13, "bold", [20, 20, 20]);
+          ty += 3;
+          headingHook = (text: string) => {
+            if (/^\d+(\.\d+)+\.?\s+\S/.test(text)) tplToc.push({ title: text, page: doc.getNumberOfPages(), indent: true });
+          };
+          ty = writeMultiLine(content, ty, 10);
+          headingHook = null;
+        }
+
+        // ── Price schedule ──
+        if (tdoc.includePriceSchedule && getContent("clinData")) {
+          doc.addPage();
+          ty = 24;
+          tplToc.push({ title: "Price Schedule", page: doc.getNumberOfPages() });
+          ty = writeText("Price Schedule", ty, 13, "bold", [20, 20, 20]);
+          ty += 4;
+          renderPricingBlock(ty);
+        }
+
+        // ── Fill the TOC page ──
+        if (tplTocPage) {
+          doc.setPage(tplTocPage);
+          let tocY = 30;
+          doc.setFontSize(14);
+          doc.setFont("helvetica", "bold");
+          doc.setTextColor(30, 30, 30);
+          doc.text("Table of Contents", margin, tocY);
+          tocY += 10;
+          const tocLine = (title: string, page: string, indent: boolean) => {
+            const xOff = indent ? margin + 6 : margin;
+            doc.setFontSize(10);
+            doc.setFont("helvetica", indent ? "normal" : "bold");
+            doc.setTextColor(40, 40, 40);
+            const t = (doc.splitTextToSize(title, maxWidth - 30) as string[])[0];
+            const avail = pageWidth - margin - 12 - (xOff + doc.getTextWidth(t) + 2);
+            const dots = ".".repeat(Math.max(3, Math.floor(avail / Math.max(doc.getTextWidth("."), 0.5))));
+            doc.text(`${t} ${dots}`, xOff, tocY);
+            doc.text(page, pageWidth - margin, tocY, { align: "right" });
+            tocY += 6;
+          };
+          for (const e of tplToc) tocLine(e.title, String(e.page), Boolean(e.indent));
+          tocLine("Appendix A — Forms & Certifications", "Appended", false);
+
+          let ny = Math.max(tocY + 14, pageHeight - 85);
+          if (tdoc.proprietaryNotice) {
+            doc.setFontSize(9);
+            doc.setFont("helvetica", "italic");
+            doc.setTextColor(70, 70, 70);
+            for (const l of doc.splitTextToSize(tdoc.proprietaryNotice, maxWidth) as string[]) {
+              if (ny > pageHeight - 18) break;
+              doc.text(l, margin, ny);
+              ny += 4.3;
+            }
+            ny += 5;
+          }
+          // Use the period actually stated in the drafted Price paragraph (it follows
+          // the solicitation's acceptance period when one is specified).
+          const statedDays = bodyKeys
+            .map((k) => (getContent(k) || "").match(/valid for (?:a period of )?(?:[a-z\- ]+\()?(\d{1,4})\)? calendar days/i))
+            .find((m) => m)?.[1];
+          const validDays = Number(statedDays || tdoc.validityDays || 0);
+          if (validDays && ny < pageHeight - 14) {
+            doc.setFontSize(10);
+            doc.setFont("helvetica", "bold");
+            doc.setTextColor(40, 40, 40);
+            doc.text(`This proposal is valid for a period of ${daysInWords(validDays)} calendar days from the date of submission.`, margin, ny, { maxWidth });
+          }
+        }
+
+        // ── Running header + page number on every page ──
+        const totalPages = doc.getNumberOfPages();
+        for (let pnum = 1; pnum <= totalPages; pnum++) {
+          doc.setPage(pnum);
+          doc.setFontSize(8);
+          doc.setFont("helvetica", "bold");
+          doc.setTextColor(100, 100, 100);
+          if (headerLine) doc.text(headerLine, margin, 12, { maxWidth: maxWidth - 20 });
+          doc.setFont("helvetica", "normal");
+          doc.text(`pg. ${pnum}`, pageWidth - margin, 12, { align: "right" });
+          doc.setDrawColor(200, 200, 200);
+          doc.line(margin, 14, pageWidth - margin, 14);
+        }
+        doc.setPage(totalPages);
+      } else {
       // ─── PAGE 1: COVER PAGE ───────────────────────────────────
       doc.setFontSize(24);
       doc.setFont("helvetica", "bold");
@@ -1889,18 +2369,6 @@ export default function DraftViewerPage() {
       // Gate on persisted metadata first; fall back to detecting an xlsx in
       // the opportunity's attachment list so drafts saved before metadata was
       // persisted still skip the inline table.
-      const pdfOppWide = data.opportunity as unknown as { attachments?: Array<{ name?: string; type?: string }> } | undefined;
-      const pdfAttachments = pdfOppWide?.attachments || [];
-      const pdfOppHasXlsx = pdfAttachments.some((a) => {
-        const ext = (a?.name || "").toLowerCase().split(".").pop() || "";
-        const tp = (a?.type || "").toUpperCase();
-        return ext === "xlsx" || ext === "xls" || tp === "XLSX" || tp === "XLS" || tp === "EXCEL";
-      });
-      const hasExcelPricing =
-        data.pricingExcel?.source === "template_filled" ||
-        (data.attachmentAnalysis?.pricingFormatType === "spreadsheet" && data.attachmentAnalysis?.pricingFormatUrl) ||
-        pdfOppHasXlsx;
-
       doc.addPage();
       addPageHeader(solNum, comp.name);
       y = 22;
@@ -1913,163 +2381,7 @@ export default function DraftViewerPage() {
       doc.text(clinLabel, margin, y);
       y += 8;
 
-      if (hasExcelPricing) {
-        // RFP with Excel pricing — just add a reference note, no detailed table
-        doc.setFontSize(10);
-        doc.setFont("helvetica", "normal");
-        doc.setTextColor(60, 60, 60);
-        doc.text("Pricing is provided in the attached Excel pricing schedule as required by the solicitation.", margin, y);
-        y += 6;
-        const sourceName = data.pricingExcel?.filename
-          || data.attachmentAnalysis?.pricingFormatSource
-          || "Solicitation pricing spreadsheet";
-        doc.text(`Source: ${sourceName}`, margin, y);
-      } else {
-
-      // Try to parse structured CLIN data for table rendering
-      // Use edited content first (user may have edited pricing), fallback to original draft data
-      const rawClinData = getContent("clinData") || data.draft.clinData || data.draft.clinPricing || "";
-      const clinGroups = parseClinData(rawClinData);
-
-      if (clinGroups && clinGroups.length > 0) {
-        // ── Render proper CLIN table with borders ──
-        const colWidths = [14, 52, 18, 16, 26, 28]; // mm
-        const tableWidth = colWidths.reduce((a, b) => a + b, 0);
-        const tableX = margin;
-        const rowHeight = 5;
-        const subRowHeight = 3.5;
-
-        const drawTableHeader = () => {
-          doc.setFillColor(30, 41, 59); // slate-800
-          doc.rect(tableX, y - 3.5, tableWidth, rowHeight + 1, "F");
-          doc.setFontSize(7);
-          doc.setFont("helvetica", "bold");
-          doc.setTextColor(255, 255, 255);
-          let cx = tableX + 1;
-          const headers = ["ITEM", "SUPPLIES/SERVICE", "QTY", "UNIT", "UNIT PRICE", "AMOUNT"];
-          for (let i = 0; i < headers.length; i++) {
-            doc.text(headers[i], cx, y);
-            cx += colWidths[i];
-          }
-          y += rowHeight + 1;
-        };
-
-        for (const group of clinGroups) {
-          // Period header (Base Year, Option Year 1, etc.)
-          if (y + 20 > pageHeight - 20) {
-            doc.addPage();
-            addPageHeader(solNum, comp.name);
-            y = 22;
-          }
-
-          doc.setFillColor(241, 245, 249); // slate-100
-          doc.rect(tableX, y - 3.5, tableWidth, rowHeight + 1, "F");
-          doc.setDrawColor(200, 200, 200);
-          doc.rect(tableX, y - 3.5, tableWidth, rowHeight + 1, "S");
-          doc.setFontSize(8);
-          doc.setFont("helvetica", "bold");
-          doc.setTextColor(30, 30, 30);
-          doc.text(group.period.toUpperCase(), tableX + 2, y);
-          y += rowHeight + 2;
-
-          // Table header row
-          drawTableHeader();
-
-          for (const item of group.items) {
-            // Check if we need a new page
-            if (y + 18 > pageHeight - 20) {
-              doc.addPage();
-              addPageHeader(solNum, comp.name);
-              y = 22;
-              drawTableHeader();
-            }
-
-            // Main row with item data
-            doc.setFontSize(7);
-            doc.setFont("helvetica", "bold");
-            doc.setTextColor(40, 40, 40);
-            let cx = tableX + 1;
-            doc.text(item.item, cx, y);
-            cx += colWidths[0];
-
-            doc.setFont("helvetica", "normal");
-            // Truncate description to fit
-            const descLines = doc.splitTextToSize(item.description, colWidths[1] - 2);
-            doc.text(descLines[0], cx, y);
-            cx += colWidths[1];
-
-            doc.text(String(item.qty), cx, y);
-            cx += colWidths[2];
-            doc.text(item.unit, cx, y);
-            cx += colWidths[3];
-            doc.text(`$${item.unitPrice.toLocaleString("en-US", { minimumFractionDigits: 2 })}`, cx, y);
-            cx += colWidths[4];
-            doc.setFont("helvetica", "bold");
-            doc.text(`$${item.amount.toLocaleString("en-US", { minimumFractionDigits: 2 })}`, cx, y);
-            y += rowHeight;
-
-            // Sub-row: description continuation + PSC + pricing arrangement
-            doc.setFontSize(6);
-            doc.setFont("helvetica", "italic");
-            doc.setTextColor(100, 100, 100);
-            const descMaxWidth = tableWidth - colWidths[0] - 2;
-            if (descLines.length > 1) {
-              const remainingDesc = descLines.slice(1).join(" ");
-              const wrappedRemaining = doc.splitTextToSize(remainingDesc, descMaxWidth);
-              for (const wLine of wrappedRemaining) {
-                if (y + subRowHeight > pageHeight - 20) {
-                  doc.addPage();
-                  addPageHeader(solNum, comp.name);
-                  y = 22;
-                  drawTableHeader();
-                }
-                doc.text(wLine, tableX + colWidths[0] + 1, y);
-                y += subRowHeight;
-              }
-            }
-            doc.text(`PSC: ${item.psc} | ${item.pricingArrangement}`, tableX + colWidths[0] + 1, y);
-            y += subRowHeight;
-
-            // Light separator between items (no heavy border)
-            y += 1;
-          }
-
-          // Subtotal row
-          const subtotal = group.items.reduce((sum, i) => sum + i.amount, 0);
-          doc.setFillColor(248, 250, 252);
-          doc.rect(tableX, y - 1, tableWidth, rowHeight + 1, "F");
-          doc.setDrawColor(200, 200, 200);
-          doc.rect(tableX, y - 1, tableWidth, rowHeight + 1, "S");
-          doc.setFontSize(7);
-          doc.setFont("helvetica", "bold");
-          doc.setTextColor(30, 30, 30);
-          const subtotalX = tableX + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3];
-          doc.text("SUBTOTAL:", subtotalX, y + 2);
-          doc.text(`$${subtotal.toLocaleString("en-US", { minimumFractionDigits: 2 })}`, subtotalX + colWidths[4], y + 2);
-          y += rowHeight + 4;
-        }
-
-        // Grand total
-        const grandTotal = clinGroups.reduce((sum, g) => sum + g.items.reduce((s, i) => s + i.amount, 0), 0);
-        doc.setFillColor(30, 41, 59);
-        doc.rect(tableX, y - 1, tableWidth, rowHeight + 2, "F");
-        doc.setFontSize(8);
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(255, 255, 255);
-        const grandX = tableX + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3];
-        doc.text("GRAND TOTAL:", grandX, y + 2);
-        doc.text(`$${grandTotal.toLocaleString("en-US", { minimumFractionDigits: 2 })}`, grandX + colWidths[4], y + 2);
-      } else {
-        // Fallback: render pricing as plain text if structured parsing failed
-        const clinText = getContent("clinData") || rawClinData;
-        if (clinText) {
-          doc.setFontSize(9);
-          doc.setFont("helvetica", "normal");
-          doc.setTextColor(40, 40, 40);
-          y = writeMultiLine(clinText, y, 9);
-        }
-      }
-      } // end else (no Excel pricing)
+      y = renderPricingBlock(y);
 
       // ─── EXTRA SECTIONS (added by AI assistant via add_new_section) ─────
       // Render any user-added sections that aren't in the static SECTION_DEFS
@@ -2133,6 +2445,8 @@ export default function DraftViewerPage() {
       doc.text(`${appendixTitle} ${appDots}`, margin, tocY);
       doc.text("Appended", pageWidth - margin, tocY, { align: "right" });
 
+      } // end legacy layout
+
       // ─── MERGE SF1449 + DFARS ──────────────────────────────────
       const mainPdfBytes = doc.output("arraybuffer");
       const mainPdfDoc = await PDFDocument.load(mainPdfBytes);
@@ -2143,7 +2457,11 @@ export default function DraftViewerPage() {
       // Track where Amendment pages should be inserted. Default = right after
       // cover (index 1). If SF1449 is inserted below, this bumps to "after the
       // last SF1449 page" so the Amendment lands right after SF1449.
-      let amendmentInsertIdx = 1;
+      // Legacy layout: forms go right after the cover page. Template layout:
+      // forms go after the proposal body (as attachments) so the cover stays
+      // first and the "pg. N" numbering / TOC page numbers remain correct.
+      const formsInsertBase = tplCfg ? mainPdfDoc.getPageCount() : 1;
+      let amendmentInsertIdx = formsInsertBase;
 
       if (analysisData?.sf1449Found && analysisData.sf1449SourceUrl) {
         try {
@@ -2174,14 +2492,14 @@ export default function DraftViewerPage() {
 
               // Insert all SF1449 pages after cover page
               for (let pi = 0; pi < sf1449Pages.length; pi++) {
-                mainPdfDoc.insertPage(1 + pi, sf1449Pages[pi]);
+                mainPdfDoc.insertPage(formsInsertBase + pi, sf1449Pages[pi]);
               }
-              amendmentInsertIdx = 1 + sf1449Pages.length;
+              amendmentInsertIdx = formsInsertBase + sf1449Pages.length;
 
               // Overlay company info via pdf-lib using detected field positions
               {
                 const { rgb: sfRgb } = await import("pdf-lib");
-                const firstPage = mainPdfDoc.getPage(1); // SF1449 is now page 2 (index 1)
+                const firstPage = mainPdfDoc.getPage(formsInsertBase); // first SF1449 page
                 const pgWidth = firstPage.getWidth();
                 const pgHeight = firstPage.getHeight();
 
@@ -2494,7 +2812,7 @@ export default function DraftViewerPage() {
             );
             // Insert at index 1, 2, ... so SF18 sits right after the cover.
             for (let pi = 0; pi < sf18Pages.length; pi++) {
-              mainPdfDoc.insertPage(1 + pi, sf18Pages[pi]);
+              mainPdfDoc.insertPage(formsInsertBase + pi, sf18Pages[pi]);
             }
             // ─── Overlay signature on SF18 Block 14 ──
             // Same signature image SF1449 uses. The backend's fill-sf18
@@ -2512,7 +2830,7 @@ export default function DraftViewerPage() {
                 const sigImg = isPng
                   ? await mainPdfDoc.embedPng(sigBytes)
                   : await mainPdfDoc.embedJpg(sigBytes);
-                const sf18Page = mainPdfDoc.getPage(1);
+                const sf18Page = mainPdfDoc.getPage(formsInsertBase);
                 // Block 14 signature box on SF18-95a, scaled to fit
                 sf18Page.drawImage(sigImg, {
                   x: 315,
@@ -2569,7 +2887,7 @@ export default function DraftViewerPage() {
     } finally {
       setGeneratingPdf(false);
     }
-  }, [data, getContent, extraSections]);
+  }, [data, getContent, extraSections, proposalTemplate, sectionOrder]);
 
   // Keep the ref in sync so toggleSubmitted can call handleDownloadPdf
   // even though it's declared before the function above.
@@ -2593,7 +2911,7 @@ export default function DraftViewerPage() {
   // Show any section the backend actually drafted. For RFQs the section picker
   // may add normally-RFP-only sections (technical/management/QCP/past perf);
   // presence of content is the reliable signal — no bid-type filter.
-  const allSectionsRaw = [...SECTION_DEFS, ...extraSections].filter((s) => Boolean(getContent(s.key)));
+  const allSectionsRaw = [...sectionDefs, ...extraSections].filter((s) => Boolean(getContent(s.key)));
   // Apply user-customized drag-reordered order if present.
   const sections = (() => {
     if (!sectionOrder) return allSectionsRaw;
@@ -2972,6 +3290,24 @@ export default function DraftViewerPage() {
 
               {/* Section Content */}
               <div className="px-4 sm:px-6 py-4 sm:py-6">
+                {currentSection?.key === "clinData" && data?.pricingModel && (
+                  <PricingAssumptionsPanel
+                    key={draftId || "new-draft"}
+                    pricingModel={data.pricingModel}
+                    draftId={draftId}
+                    noticeId={data.opportunity?.noticeId}
+                    currentTotal={(parseClinData(getContent("clinData") || "") || []).reduce(
+                      (sum, g) => sum + g.items.reduce((a, i) => a + (i.amount || i.qty * i.unitPrice), 0),
+                      0,
+                    )}
+                    onApplied={(clinData, model) => {
+                      updateContent("clinData", clinData);
+                      setData((prev) => (prev ? { ...prev, pricingModel: model } : prev));
+                      setSaveStatus("unsaved");
+                      setTimeout(() => triggerSave(), 300);
+                    }}
+                  />
+                )}
                 {editMode && currentSection?.key === "clinData" ? (
                   // ── CLIN section edit mode: inline editable table ──
                   (() => {

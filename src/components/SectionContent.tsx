@@ -28,6 +28,11 @@ import { useEffect, useId, useRef, useState } from "react";
 // ── Mermaid theme tuned to federal / professional proposal styling ──────────
 const MERMAID_THEME = {
   theme: "base" as const,
+  // Plain SVG text labels (no HTML foreignObject): foreignObject taints the
+  // canvas when the PDF export rasterizes diagrams, which silently dropped
+  // org charts from downloaded PDFs.
+  htmlLabels: false,
+  flowchart: { htmlLabels: false },
   themeVariables: {
     // Clean corporate palette — dark navy primary, muted slate accents
     primaryColor: "#1e3a8a",        // indigo-900 (headings, active nodes)

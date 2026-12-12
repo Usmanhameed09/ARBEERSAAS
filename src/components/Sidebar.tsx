@@ -22,6 +22,7 @@ import {
   X,
   DollarSign,
   BookOpen,
+  LayoutTemplate,
 } from "lucide-react";
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
@@ -49,7 +50,15 @@ const navItems: NavItem[] = [
       { label: "Pipeline", icon: GitBranch, href: "/opportunities/pipeline" },
     ],
   },
-  { label: "Proposal Workspace", icon: FileText, href: "/proposals" },
+  {
+    label: "Proposal Workspace",
+    icon: FileText,
+    href: "/proposals",
+    subItems: [
+      { label: "Drafts", icon: FolderOpen, href: "/proposals" },
+      { label: "Proposal Template", icon: LayoutTemplate, href: "/proposals/template" },
+    ],
+  },
   { label: "Subcontractors", icon: Users, href: "/subcontractors" },
   {
     label: "Outreach",

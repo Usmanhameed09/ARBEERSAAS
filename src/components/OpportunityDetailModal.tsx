@@ -30,7 +30,8 @@ import {
 import type { Opportunity } from "@/data/opportunities";
 import { formatContractValue } from "@/lib/usaspending";
 import { generateSummaryPdf } from "@/lib/generateSummaryPdf";
-import { downloadOpportunityDocuments, generateDraftV2, API_BASE } from "@/lib/api";
+import { downloadOpportunityDocuments, generateDraftV2, getPricingSettings, API_BASE } from "@/lib/api";
+import type { PricingSettings } from "@/lib/api";
 import DraftSectionPickerModal from "./DraftSectionPickerModal";
 import DraftProgressOverlay from "./DraftProgressOverlay";
 
@@ -69,6 +70,38 @@ export default function OpportunityDetailModal({
   const [generatingDraft, setGeneratingDraft] = useState(false);
   const [selectedPricing, setSelectedPricing] = useState<"low" | "recommended" | "high">("recommended");
   const [showSectionPicker, setShowSectionPicker] = useState(false);
+  // Per-bid labor pricing — labor rates differ by state, so the user sets the
+  // rate for THIS solicitation (prefilled from Company Profile → Pricing Settings).
+  const [acctPricing, setAcctPricing] = useState<PricingSettings | null>(null);
+  const [bidRate, setBidRate] = useState("");
+  const [bidExpense, setBidExpense] = useState("");
+  const [bidProfit, setBidProfit] = useState("");
+  const [profitTouched, setProfitTouched] = useState(false);
+  const [showMargins, setShowMargins] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    getPricingSettings().then((res) => {
+      if (!alive || !res) return;
+      setAcctPricing(res.settings);
+      setBidRate(String(res.settings.laborRate));
+      setBidExpense(String(res.settings.otherExpensePct));
+    });
+    return () => { alive = false; };
+  }, []);
+  // Profit follows the selected tier until the user edits it by hand.
+  useEffect(() => {
+    if (!acctPricing || profitTouched) return;
+    const p = selectedPricing === "low" ? acctPricing.profitPctLow
+      : selectedPricing === "high" ? acctPricing.profitPctHigh : acctPricing.profitPct;
+    setBidProfit(String(p));
+  }, [acctPricing, selectedPricing, profitTouched]);
+  const bidOverrides = () => {
+    const o: { laborRate?: number; otherExpensePct?: number; profitPct?: number } = {};
+    const r = parseFloat(bidRate); if (r > 0) o.laborRate = r;
+    const e = parseFloat(bidExpense); if (e >= 0 && bidExpense !== "") o.otherExpensePct = e;
+    const pr = parseFloat(bidProfit); if (pr >= 0 && bidProfit !== "") o.profitPct = pr;
+    return o;
+  };
   const bidType = opportunity.bidType;
   const isRFQ = bidType === "RFQ";
 
@@ -91,7 +124,7 @@ export default function OpportunityDetailModal({
     setShowSectionPicker(false);
     setGeneratingDraft(true);
     try {
-      const result = await generateDraftV2(opportunity, selectedPricing, sectionsOverride);
+      const result = await generateDraftV2(opportunity, selectedPricing, sectionsOverride, bidOverrides());
       if (result.success && result.draft) {
         localStorage.setItem("arber_draft_data", JSON.stringify(result));
         window.open("/opportunities/draft", "_blank");
@@ -596,6 +629,63 @@ export default function OpportunityDetailModal({
             </div>
           </div>
         </div>
+
+        {/* Labor pricing for this bid */}
+        {isGo && (
+          <div className="px-4 sm:px-6 py-3 border-t border-gray-100 bg-white flex-shrink-0">
+            <div className="flex flex-wrap items-end gap-x-4 gap-y-2">
+              <div>
+                <label className="block text-[10px] sm:text-[11px] font-semibold uppercase tracking-wide text-gray-500 mb-1">
+                  Labor rate for this bid
+                </label>
+                <div className="relative w-32">
+                  <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-gray-400">$</span>
+                  <input
+                    type="number" inputMode="decimal" min={1} step={0.25}
+                    value={bidRate}
+                    onChange={(e) => setBidRate(e.target.value)}
+                    placeholder="65"
+                    className="w-full rounded-lg border border-gray-200 bg-gray-50 pl-6 pr-9 py-1.5 text-sm font-semibold text-gray-800 outline-none focus:border-amber-400 focus:bg-white"
+                  />
+                  <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-gray-400">/hr</span>
+                </div>
+              </div>
+              {showMargins ? (
+                <>
+                  <div>
+                    <label className="block text-[10px] sm:text-[11px] font-semibold uppercase tracking-wide text-gray-500 mb-1">Expenses</label>
+                    <div className="relative w-24">
+                      <input type="number" inputMode="decimal" min={0} step={0.5} value={bidExpense}
+                        onChange={(e) => setBidExpense(e.target.value)}
+                        className="w-full rounded-lg border border-gray-200 bg-gray-50 pl-2.5 pr-7 py-1.5 text-sm font-semibold text-gray-800 outline-none focus:border-amber-400 focus:bg-white" />
+                      <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-gray-400">%</span>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] sm:text-[11px] font-semibold uppercase tracking-wide text-gray-500 mb-1">Profit</label>
+                    <div className="relative w-24">
+                      <input type="number" inputMode="decimal" min={0} step={0.5} value={bidProfit}
+                        onChange={(e) => { setProfitTouched(true); setBidProfit(e.target.value); }}
+                        className="w-full rounded-lg border border-gray-200 bg-gray-50 pl-2.5 pr-7 py-1.5 text-sm font-semibold text-gray-800 outline-none focus:border-amber-400 focus:bg-white" />
+                      <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-gray-400">%</span>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <p className="text-[11px] text-gray-500 pb-1.5">
+                  + {bidExpense || "10"}% expenses, + {bidProfit || "20"}% profit{" "}
+                  <button type="button" onClick={() => setShowMargins(true)} className="font-semibold text-amber-700 hover:underline">
+                    Edit
+                  </button>
+                </p>
+              )}
+              <p className="w-full text-[10px] sm:text-[11px] text-gray-400">
+                Labor rates differ by location{opportunity.placeOfPerformance ? ` (this bid: ${opportunity.placeOfPerformance})` : ""}.
+                Set the rate for this solicitation; your default lives in Company Profile → Pricing Settings. You can also change it later on the draft.
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* Footer actions */}
         <div className="px-4 sm:px-6 py-3 sm:py-4 border-t border-gray-100 flex items-center gap-2 sm:gap-3 flex-shrink-0 bg-gray-50 flex-wrap">

@@ -33,6 +33,7 @@ import {
 } from "lucide-react";
 import { NAICS_CODES } from "@/data/opportunities";
 import AppIcon from "@/components/AppIcon";
+import PricingSettingsSection from "@/components/PricingSettingsSection";
 import { useAuth } from "@/context/AuthContext";
 import { API_BASE } from "@/lib/api";
 
@@ -925,6 +926,9 @@ export default function CompanyProfileForm() {
           </div>
         </div>
       </SectionShell>
+
+      {/* Pricing Settings — default labor rate & margins (own Save button) */}
+      <PricingSettingsSection />
 
       {/* Insurance & Bonding */}
       <SectionShell

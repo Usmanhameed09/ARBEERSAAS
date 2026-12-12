@@ -449,7 +449,182 @@ export interface DraftResult {
     pricingFormatUrl?: string;
   };
   pricingExcel?: { base64: string; filename: string; generated: boolean; source?: string };
+  /** Saved cost build — present when CLINs were priced by the labor cost model. */
+  pricingModel?: PricingModel;
   error?: string;
+}
+
+// ============================================================================
+// PRICING SETTINGS + PER-BID RATES
+// ============================================================================
+
+/** Account-level pricing defaults. Percentages are whole numbers (10 = 10%). */
+export interface PricingSettings {
+  laborRate: number;
+  otherExpensePct: number;
+  profitPctLow: number;
+  profitPct: number;
+  profitPctHigh: number;
+}
+
+/** Per-bid override sent with Generate / Recalculate. */
+export interface PricingOverrides {
+  laborRate?: number;
+  otherExpensePct?: number;
+  profitPct?: number;
+}
+
+export interface PricingModelParams {
+  laborRate: number;
+  otherExpensePct: number;
+  profitPct: number;
+  tier: string;
+  loadedRate: number;
+}
+
+export interface PricingModel {
+  version: number;
+  params: PricingModelParams;
+  driversHeader?: Record<string, unknown>;
+  clinItems: Array<Record<string, unknown>>;
+  breakdown: Array<Record<string, unknown>>;
+  assumptions?: string[];
+  referenceBid?: number;
+  tier?: string;
+}
+
+export async function getPricingSettings(): Promise<{ settings: PricingSettings; defaults: PricingSettings; customized: boolean } | null> {
+  try {
+    const resp = await fetch(`${API_BASE}/profile/pricing-settings`, { headers: getAuthHeaders() });
+    const data = await resp.json();
+    if (!data?.success) return null;
+    return { settings: data.settings, defaults: data.defaults, customized: Boolean(data.customized) };
+  } catch {
+    return null;
+  }
+}
+
+// ── Proposal template (user-editable proposal format) ──────────────────────
+
+export interface ProposalTemplateSubsection {
+  number: string;
+  title: string;
+}
+
+export interface ProposalTemplateSection {
+  key: string;
+  number: string;
+  title: string;
+  enabled: boolean;
+  minWords: number;
+  maxWords: number;
+  subsections: ProposalTemplateSubsection[];
+  instructions: string;
+  example: string;
+}
+
+export interface ProposalTemplateDocument {
+  coverTitle: string;
+  businessDesignation: string;
+  headerText: string;
+  includeResponsePage: boolean;
+  signatureAuthorityLabel: string;
+  includeTableOfContents: boolean;
+  proprietaryNotice: string;
+  validityDays: number;
+  includePriceSchedule: boolean;
+  includeComplianceMatrix: boolean;
+  globalInstructions: string;
+}
+
+export interface ProposalTemplate {
+  version: number;
+  name: string;
+  active: boolean;
+  document: ProposalTemplateDocument;
+  sections: ProposalTemplateSection[];
+}
+
+export async function getProposalTemplate(): Promise<{ template: ProposalTemplate; defaultTemplate: ProposalTemplate; customized: boolean } | null> {
+  try {
+    const resp = await fetch(`${API_BASE}/profile/proposal-template`, { headers: getAuthHeaders() });
+    const data = await resp.json();
+    if (!data?.success) return null;
+    return { template: data.template, defaultTemplate: data.defaultTemplate, customized: Boolean(data.customized) };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveProposalTemplate(template: ProposalTemplate): Promise<{ success: boolean; template?: ProposalTemplate; error?: string }> {
+  try {
+    const resp = await fetch(`${API_BASE}/profile/proposal-template`, {
+      method: "PUT",
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ template }),
+    });
+    const data = await resp.json();
+    return { success: Boolean(data?.success), template: data?.template, error: data?.error ? parseApiError(data, "Could not save.") : undefined };
+  } catch {
+    return { success: false, error: "Couldn't reach the server. Check your connection and try again." };
+  }
+}
+
+export async function resetProposalTemplate(): Promise<{ success: boolean; template?: ProposalTemplate; error?: string }> {
+  try {
+    const resp = await fetch(`${API_BASE}/profile/proposal-template`, { method: "DELETE", headers: getAuthHeaders() });
+    const data = await resp.json();
+    return { success: Boolean(data?.success), template: data?.template };
+  } catch {
+    return { success: false, error: "Couldn't reach the server. Check your connection and try again." };
+  }
+}
+
+export async function savePricingSettings(settings: Partial<PricingSettings>): Promise<{ success: boolean; settings?: PricingSettings; error?: string }> {
+  try {
+    const resp = await fetch(`${API_BASE}/profile/pricing-settings`, {
+      method: "PUT",
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ settings }),
+    });
+    const data = await resp.json();
+    return { success: Boolean(data?.success), settings: data?.settings, error: data?.error ? parseApiError(data, "Could not save.") : undefined };
+  } catch {
+    return { success: false, error: "Couldn't reach the server. Check your connection and try again." };
+  }
+}
+
+export interface RepriceResult {
+  success: boolean;
+  clinData?: string;
+  grandTotal?: number;
+  pricingModel?: PricingModel;
+  narrative?: string;
+  error?: string;
+}
+
+/** Re-price a draft's CLINs with a new rate / expense % / profit % — instant, no AI call. */
+export async function repriceDraft(payload: {
+  pricingModel: PricingModel;
+  laborRate: number;
+  otherExpensePct: number;
+  profitPct: number;
+  tier?: string;
+  draftId?: string | null;
+  noticeId?: string;
+}): Promise<RepriceResult> {
+  try {
+    const resp = await fetch(`${API_BASE}/draft/reprice`, {
+      method: "POST",
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ ...payload, draftId: payload.draftId || undefined }),
+    });
+    const data = await resp.json();
+    if (!data?.success) return { success: false, error: parseApiError(data, "Could not recalculate prices.") };
+    return data as RepriceResult;
+  } catch {
+    return { success: false, error: "Couldn't reach the server. Check your connection and try again." };
+  }
 }
 
 // ============================================================================
@@ -514,6 +689,7 @@ export async function generateDraftV2(
   opportunity: Opportunity,
   selectedPricing?: "low" | "recommended" | "high",
   sectionsOverride?: string[],
+  pricingOverrides?: PricingOverrides,
 ): Promise<DraftResultV2> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 35 * 60 * 1000); // 35 min timeout for v2 (Gemini section writers on dense SOWs + compliance verify can hit 25-30 min)
@@ -524,6 +700,9 @@ export async function generateDraftV2(
     };
     if (sectionsOverride && sectionsOverride.length > 0) {
       body.sectionsOverride = sectionsOverride;
+    }
+    if (pricingOverrides && Object.keys(pricingOverrides).length > 0) {
+      body.pricingOverrides = pricingOverrides;
     }
     const resp = await fetch(`${DIRECT_BACKEND_API_BASE}/generate-draft-v2`, {
       method: "POST",
